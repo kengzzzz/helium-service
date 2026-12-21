@@ -35,7 +35,7 @@ WORKDIR /app
 
 EXPOSE 8000
 
-HEALTHCHECK --start-period=3s --start-interval=5s --interval=5m --timeout=10s \
+HEALTHCHECK --start-period=2m --start-interval=5s --interval=5m --timeout=10s \
     CMD ["helium-service", "healthcheck"]
 
 ENTRYPOINT ["helium-service"]

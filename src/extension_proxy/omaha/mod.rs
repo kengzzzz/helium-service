@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     body::Body,
@@ -18,13 +18,12 @@ mod response_v3;
 mod response_v4;
 
 const MAX_EXTENSIONS_PER_REQUEST: usize = 100;
-const CHROME_COMPONENTS_CRXSET: &str = "hfnkpimlhhgieaddgfemjhofmfblmnib";
 pub(crate) const OMAHA_JSON_PREFIX: &str = ")]}'";
 
 #[derive(Clone, Default)]
 pub(crate) struct OmahaState {
     chromium_versions: chromium_version::ChromiumVersionCache,
-    mixins: Arc<Mutex<HashMap<ServiceId, MixinPool>>>,
+    mixins: Arc<Mutex<MixinPool>>,
 }
 
 #[derive(Clone, Default)]
@@ -37,12 +36,6 @@ pub(crate) struct App {
     appid: String,
     version: String,
     updatecheck: Option<Value>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ServiceId {
-    ChromeWebstore,
-    ChromeComponents,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +61,6 @@ pub(crate) async fn handle_omaha_query(
     service: ExtensionProxyService,
     request: Request<Body>,
 ) -> Result<Response, ServiceError> {
-    let service_id = get_service_id(request.uri().path());
     let user_agent = request
         .headers()
         .get("user-agent")
@@ -76,25 +68,19 @@ pub(crate) async fn handle_omaha_query(
         .unwrap_or_default()
         .to_string();
     let data = get_data(request).await?;
-    let filtered_apps = check_and_filter_apps(service_id, data.apps)?;
-    if filtered_apps.is_empty() {
+    let apps = check_apps(data.apps)?;
+    if apps.is_empty() {
         return Err(bad_request("no allowed extension IDs left to fetch"));
     }
 
-    let mut apps_with_mixins = add_random_extensions(&service, service_id, &filtered_apps).await;
+    let mut apps_with_mixins = add_random_extensions(&service, &apps).await;
     fastrand::shuffle(&mut apps_with_mixins);
 
-    let mut omaha_response = request::request(
-        &service,
-        service_id,
-        data.protocol,
-        &apps_with_mixins,
-        &user_agent,
-    )
-    .await?;
+    let mut omaha_response =
+        request::request(&service, data.protocol, &apps_with_mixins, &user_agent).await?;
 
-    add_to_pool_from_response(&service, service_id, &omaha_response).await;
-    unmix_response(&filtered_apps, &mut omaha_response)?;
+    add_to_pool_from_response(&service, &omaha_response).await;
+    unmix_response(&apps, &mut omaha_response)?;
 
     match data.protocol {
         ProtocolVersion::V3 => {
@@ -103,14 +89,6 @@ pub(crate) async fn handle_omaha_query(
         ProtocolVersion::V4 => {
             response_v4::create_response(&service, data.response_type, omaha_response).await
         }
-    }
-}
-
-fn get_service_id(path: &str) -> ServiceId {
-    if path == "/com" {
-        ServiceId::ChromeComponents
-    } else {
-        ServiceId::ChromeWebstore
     }
 }
 
@@ -247,11 +225,10 @@ fn get_apps_for_protocol(
         .collect()
 }
 
-fn check_and_filter_apps(service_id: ServiceId, apps: Vec<App>) -> Result<Vec<App>, ServiceError> {
+fn check_apps(apps: Vec<App>) -> Result<Vec<App>, ServiceError> {
     let mut ids = std::collections::HashSet::new();
-    let mut filtered = Vec::new();
-    for app in apps {
-        if !ids.insert(app.appid.clone()) {
+    for app in &apps {
+        if !ids.insert(app.appid.as_str()) {
             return Err(bad_request(format!(
                 "duplicates not allowed -- {}",
                 app.appid
@@ -263,36 +240,23 @@ fn check_and_filter_apps(service_id: ServiceId, apps: Vec<App>) -> Result<Vec<Ap
         if app.version.is_empty() || app.version.len() > 16 {
             return Err(bad_request(format!("invalid version -- {}", app.version)));
         }
-
-        if service_id == ServiceId::ChromeWebstore || app.appid == CHROME_COMPONENTS_CRXSET {
-            filtered.push(app);
-        }
     }
-    Ok(filtered)
+    Ok(apps)
 }
 
-async fn add_random_extensions(
-    service: &ExtensionProxyService,
-    service_id: ServiceId,
-    apps: &[App],
-) -> Vec<App> {
+async fn add_random_extensions(service: &ExtensionProxyService, apps: &[App]) -> Vec<App> {
     let n_apps_to_mixin = ((apps.len() as f64).log2() + 1.0).ceil() as usize * 2;
     let id_set = apps
         .iter()
         .map(|app| app.appid.as_str())
         .collect::<std::collections::HashSet<_>>();
     let mut mixins = {
-        let pools = service.omaha.mixins.lock().await;
-        pools
-            .get(&service_id)
-            .map(|pool| {
-                pool.apps
-                    .iter()
-                    .filter(|app| !id_set.contains(app.appid.as_str()))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
+        let pool = service.omaha.mixins.lock().await;
+        pool.apps
+            .iter()
+            .filter(|app| !id_set.contains(app.appid.as_str()))
+            .cloned()
+            .collect::<Vec<_>>()
     };
     fastrand::shuffle(&mut mixins);
     mixins.truncate(n_apps_to_mixin);
@@ -300,11 +264,10 @@ async fn add_random_extensions(
     apps.iter().cloned().chain(mixins).collect()
 }
 
-async fn add_to_pool(service: &ExtensionProxyService, service_id: ServiceId, app: App) {
+async fn add_to_pool(service: &ExtensionProxyService, app: App) {
     const MAX_EXTENSIONS_IN_POOL: usize = 1024;
 
-    let mut pools = service.omaha.mixins.lock().await;
-    let pool = pools.entry(service_id).or_default();
+    let mut pool = service.omaha.mixins.lock().await;
     if !pool
         .apps
         .iter()
@@ -317,11 +280,7 @@ async fn add_to_pool(service: &ExtensionProxyService, service_id: ServiceId, app
     }
 }
 
-async fn add_to_pool_from_response(
-    service: &ExtensionProxyService,
-    service_id: ServiceId,
-    response: &Value,
-) {
+async fn add_to_pool_from_response(service: &ExtensionProxyService, response: &Value) {
     let Some(inner) = response.get("response") else {
         return;
     };
@@ -339,7 +298,6 @@ async fn add_to_pool_from_response(
                 {
                     add_to_pool(
                         service,
-                        service_id,
                         App {
                             appid: appid.to_string(),
                             version: version.to_string(),
@@ -361,7 +319,6 @@ async fn add_to_pool_from_response(
             {
                 add_to_pool(
                     service,
-                    service_id,
                     App {
                         appid: appid.to_string(),
                         version: version.to_string(),
@@ -463,25 +420,5 @@ mod tests {
         let apps =
             get_apps_from_query(&["id=abcdefghijklmnopabcdefghijklmnop&uc".to_string()]).unwrap();
         assert_eq!(apps[0].version, "0.0.0.0");
-    }
-
-    #[test]
-    fn components_filter_allows_only_crlset() {
-        let apps = vec![
-            App {
-                appid: CHROME_COMPONENTS_CRXSET.to_string(),
-                version: "1".to_string(),
-                updatecheck: None,
-            },
-            App {
-                appid: "abcdefghijklmnopabcdefghijklmnop".to_string(),
-                version: "1".to_string(),
-                updatecheck: None,
-            },
-        ];
-
-        let filtered = check_and_filter_apps(ServiceId::ChromeComponents, apps).unwrap();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].appid, CHROME_COMPONENTS_CRXSET);
     }
 }

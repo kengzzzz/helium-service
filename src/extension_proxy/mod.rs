@@ -1,10 +1,14 @@
 use std::sync::Arc;
 
-use axum::{Router, routing::any};
+use axum::{
+    Router,
+    routing::{any, get, post},
+};
 use reqwest::Client;
 
 use crate::error::ServiceError;
 
+mod components;
 mod config;
 mod handlers;
 mod headers;
@@ -47,14 +51,14 @@ pub fn app(service: ExtensionProxyService) -> Router {
     Router::new()
         .route("/proxy", any(handlers::handle))
         .route("/cws_snippet", any(handlers::handle))
-        .route("/com", any(handlers::handle))
         .route("/", any(handlers::handle))
         .with_state(service)
 }
 
 pub fn chrome_components_app(service: ExtensionProxyService) -> Router {
     Router::new()
-        .route("/com", any(handlers::handle))
+        .route("/com", post(components::check))
+        .route("/com/files/{*name}", get(components::file))
         .with_state(service)
 }
 

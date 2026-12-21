@@ -16,6 +16,7 @@ pub(crate) const SAFE_RESPONSE_HEADERS: &[&str] = &[
     "last-modified",
     "accept-ranges",
     "content-length",
+    "content-encoding",
     "vary",
     "content-range",
 ];

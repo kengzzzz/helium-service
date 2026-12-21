@@ -5,7 +5,8 @@ A lightweight Rust backend that supports the [Helium browser](https://github.com
 ## What it does
 
 - **uBO asset proxy** (`/ubo`) — serves uBlock Origin's `assets.json` manifest and filter lists, rewriting upstream URLs to point back through this service, with HTTP caching (ETag/If-None-Match) and Brotli compression.
-- **Extension proxy** (`/ext`, `/com`) — proxies Chrome Web Store extension update checks (Omaha protocol, v3/v4), Chrome component update checks, and CRX downloads, with HMAC-signed URLs so the origin server can't be reached directly by clients.
+- **Extension proxy** (`/ext`) — proxies Chrome Web Store extension update checks (Omaha protocol, v3/v4) and CRX downloads, with HMAC-signed URLs so the origin server can't be reached directly by clients.
+- **Component updates** (`/com`) — forwards component update checks to Helium's [components server](https://components.helium.computer/) (OpenCRLSet, uBlock Origin, translation models, Widevine and the Google components it mirrors) and serves its downloads through `/com/files/`, like the community nginx route. Widevine downloads stay on Google's URLs, as upstream.
 - **Helium bangs** (`/bangs.json`) — serves the generated community !bang definitions with long-lived caching and CORS.
 - **Compatibility endpoints** (`/`, `/robots.txt`) — mirrors the community service root redirect and crawler policy.
 - **Dictionary mirror** (`/dict`) — prepares Chromium Hunspell dictionaries during startup and serves the pre-gzipped mirror like the community nginx route.
@@ -46,7 +47,7 @@ Copy `.env.example` to `.env` and adjust as needed:
 | `UBO_USE_ORIGINAL_UBLOCK_ASSETS` | No | Set `true` to serve upstream `gorhill/uBlock` assets instead of Helium's fork (default `false`) |
 | `UBO_ASSETS_JSON_URL` | No | Override the `assets.json` source URL |
 | `UBO_ASSETS_JSON_SHA256` | No | Expected SHA-256 checksum of the custom `assets.json` (required if `UBO_ASSETS_JSON_URL` is set) |
-| `PROXY_BASE_URL` | No | Public base URL for the extension proxy; if unset, CRX proxying is disabled |
+| `PROXY_BASE_URL` | No | Public base URL for the extension proxy; if unset, CRX proxying is disabled and component downloads go straight to Helium's components server |
 | `HMAC_SECRET_FILE` | No | File containing the secret (≥32 bytes) used to sign proxied URLs; takes precedence over `HMAC_SECRET`, and an invalid configured file fails startup |
 | `HMAC_SECRET` | No | Legacy inline signing secret (≥32 chars); used only when `HMAC_SECRET_FILE` is unset |
 | `DICT_MIRROR_DIR` | No | Writable local directory for the dictionary mirror (default `/tmp/helium-dictionaries`) |

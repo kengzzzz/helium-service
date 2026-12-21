@@ -67,7 +67,8 @@ fn route_category(path: &str) -> &str {
     match path {
         "/" | "/healthz" | "/readyz" | "/connectivitycheck" | "/robots.txt" | "/bangs.json"
         | "/com" | "/dict" | "/dict/" | "/ubo/assets.json" | "/ext/proxy" | "/ext/cws_snippet"
-        | "/ext/com" | "/ext/" => path,
+        | "/ext/" => path,
+        value if value.starts_with("/com/files/") => "/com/files/{path}",
         value if value.starts_with("/ubo/") => "/ubo/{filter}",
         value if value.starts_with("/dict/") => "/dict/{path}",
         value if value.starts_with("/ext/") => "/ext/{path}",
@@ -84,5 +85,6 @@ mod tests {
         assert_eq!(route_category("/ext/proxy"), "/ext/proxy");
         assert_eq!(route_category("/ubo/list/hash/file.txt"), "/ubo/{filter}");
         assert_eq!(route_category("/dict/en-US-10-1.bdic"), "/dict/{path}");
+        assert_eq!(route_category("/com/files/a/b.crx3"), "/com/files/{path}");
     }
 }

@@ -24,7 +24,7 @@ pub(crate) async fn handle(
     match path.as_str() {
         "/proxy" => handle_payload_proxy(service, request).await,
         "/cws_snippet" => handle_snippet_proxy(service, request).await,
-        "/com" | "/" => omaha::handle_omaha_query(service, request).await,
+        "/" => omaha::handle_omaha_query(service, request).await,
         _ => Err(status_error(StatusCode::NOT_FOUND, "Not Found")),
     }
 }

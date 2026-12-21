@@ -3,10 +3,13 @@ use std::fs;
 
 use url::Url;
 
+const COMPONENTS_URL: &str = "https://components.helium.computer/";
+
 #[derive(Clone)]
 pub struct ExtensionProxyConfig {
     pub(crate) proxy_base_url: Option<Url>,
     pub(crate) hmac_secret: Option<Vec<u8>>,
+    pub(crate) components_url: Url,
 }
 
 impl ExtensionProxyConfig {
@@ -30,6 +33,7 @@ impl ExtensionProxyConfig {
         Ok(Self {
             proxy_base_url,
             hmac_secret,
+            components_url: Url::parse(COMPONENTS_URL).map_err(|err| err.to_string())?,
         })
     }
 

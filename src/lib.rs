@@ -444,14 +444,26 @@ mod tests {
             "http://127.0.0.1:9/assets.json",
             "unused",
         );
-        let response = app(ubo_service, test_extension_proxy_service())
+        let app = app(ubo_service, test_extension_proxy_service());
+
+        let top_level = app
+            .clone()
             .oneshot(Request::builder().uri("/com").body(Body::empty()).unwrap())
             .await
             .unwrap();
+        assert_eq!(top_level.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(&body[..], b"error 400: malformed request");
+        let prefixed = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/ext/com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prefixed.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -772,6 +784,7 @@ mod tests {
         ExtensionProxyService::new(Arc::new(ExtensionProxyConfig {
             proxy_base_url: Some(Url::parse("http://proxy.local/ext/").unwrap()),
             hmac_secret: Some(b"abcdefghijklmnopqrstuvwxyz123456".to_vec()),
+            components_url: Url::parse("http://127.0.0.1:9/").unwrap(),
         }))
     }
 

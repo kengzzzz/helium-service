@@ -7,7 +7,7 @@ use crate::{
 
 use super::{
     App, ExtensionProxyService, MAX_EXTENSIONS_PER_REQUEST, OMAHA_JSON_PREFIX, ProtocolVersion,
-    ServiceId, bad_request,
+    bad_request,
 };
 
 const UPDATE_SERVICE: &str = "https://clients2.google.com/service/update2/json";
@@ -15,7 +15,6 @@ const OMAHA_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(crate) async fn request(
     service: &ExtensionProxyService,
-    service_id: ServiceId,
     protocol: ProtocolVersion,
     apps: &[App],
     user_agent: &str,
@@ -47,14 +46,7 @@ pub(crate) async fn request(
             .header("sec-fetch-mode", "no-cors")
             .header("sec-fetch-site", "none")
             .header("x-goog-update-appid", app_ids)
-            .header(
-                "x-goog-update-interactivity",
-                if service_id == ServiceId::ChromeComponents {
-                    "fg"
-                } else {
-                    "bg"
-                },
-            )
+            .header("x-goog-update-interactivity", "bg")
             .header("x-goog-update-updater", format!("chrome-{browser_version}"))
             .body(serde_json::to_string(&body).map_err(ServiceError::internal)?)
             .send()

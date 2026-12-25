@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
-use reqwest::{Client, Response};
+use reqwest::{Client, ClientBuilder, Response};
 
 use crate::error::ServiceError;
 
@@ -19,12 +19,23 @@ pub(crate) fn download_client() -> Result<Client, String> {
     client(CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT)
 }
 
+/// For URLs that come from filter lists or signed links and may lead anywhere.
+pub(crate) fn public_client(read_timeout: Duration) -> Result<Client, String> {
+    crate::public_net::restrict(builder(CONNECT_TIMEOUT, read_timeout))
+        .build()
+        .map_err(|err| err.to_string())
+}
+
 pub(crate) fn client(connect_timeout: Duration, read_timeout: Duration) -> Result<Client, String> {
+    builder(connect_timeout, read_timeout)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+fn builder(connect_timeout: Duration, read_timeout: Duration) -> ClientBuilder {
     Client::builder()
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
-        .build()
-        .map_err(|err| err.to_string())
 }
 
 pub(crate) async fn checked_response(

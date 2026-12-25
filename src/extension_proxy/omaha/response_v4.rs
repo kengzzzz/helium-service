@@ -39,19 +39,20 @@ async fn filter_response(
         Some(apps) => {
             let mut filtered = Vec::with_capacity(apps.len());
             for app in apps {
-                filtered.push(json!({
+                let mut entry = json!({
                     "appid": app.get("appid").cloned().unwrap_or(Value::Null),
                     "status": app.get("status").cloned().unwrap_or(Value::Null),
                     "cohort": "",
                     "cohortname": "",
-                    "ping": {
-                        "status": app.pointer("/ping/status").cloned().unwrap_or(Value::Null),
-                    },
-                    "updatecheck": filter_updatecheck(
-                        service,
-                        app.get("updatecheck").ok_or_else(|| bad_request("invalid response"))?,
-                    ).await?,
-                }));
+                });
+                if let Some(status) = app.pointer("/ping/status") {
+                    entry["ping"] = json!({ "status": status });
+                }
+                // Apps that are not in the store have a status and no updatecheck.
+                if let Some(updatecheck) = app.get("updatecheck") {
+                    entry["updatecheck"] = filter_updatecheck(service, updatecheck).await?;
+                }
+                filtered.push(entry);
             }
             Value::Array(filtered)
         }
@@ -74,36 +75,22 @@ async fn filter_updatecheck(
         return Ok(json!({ "status": "noupdate" }));
     }
 
-    let pipelines = updatecheck
+    let Some((pipeline, operations)) = updatecheck
         .get("pipelines")
         .and_then(Value::as_array)
-        .ok_or_else(|| bad_request("updatecheck(v4): too many pipelines"))?;
-    if pipelines.len() > 1 {
-        return Err(bad_request("updatecheck(v4): too many pipelines"));
-    }
-
-    let pipeline = pipelines
-        .first()
-        .ok_or_else(|| bad_request("updatecheck(v4): too many pipelines"))?;
-    let operations = pipeline
-        .get("operations")
-        .and_then(Value::as_array)
-        .ok_or_else(|| bad_request("updatecheck(v4): unsupported ops"))?;
-    if operations.iter().any(|op| {
-        !matches!(
-            op.get("type").and_then(Value::as_str),
-            Some("download" | "crx3")
-        )
-    }) {
-        return Err(bad_request("updatecheck(v4): unsupported ops"));
-    }
+        .into_iter()
+        .flatten()
+        .find_map(full_crx_pipeline)
+    else {
+        return Ok(json!({ "status": "error-internal" }));
+    };
 
     let mut filtered_ops = Vec::new();
     for op in operations
         .iter()
         .filter(|op| op.get("type").and_then(Value::as_str) == Some("download"))
     {
-        if let Some(url) = best_url(updatecheck)? {
+        if let Some(url) = best_url(operations)? {
             let wrapped = service.wrap_url(url.as_str()).await?;
             filtered_ops.push(json!({
                 "type": "download",
@@ -138,21 +125,21 @@ async fn filter_updatecheck(
     }))
 }
 
-fn best_url(updatecheck: &Value) -> Result<Option<Url>, ServiceError> {
-    let Some(pipeline) = updatecheck
-        .get("pipelines")
-        .and_then(Value::as_array)
-        .and_then(|pipelines| pipelines.first())
-    else {
-        return Ok(None);
-    };
-    let Some(download_op) = pipeline
-        .get("operations")
-        .and_then(Value::as_array)
-        .and_then(|ops| {
-            ops.iter()
-                .find(|op| op.get("type").and_then(Value::as_str) == Some("download"))
-        })
+fn full_crx_pipeline(pipeline: &Value) -> Option<(&Value, &[Value])> {
+    let operations = pipeline.get("operations")?.as_array()?;
+    let supported = operations.iter().all(|op| {
+        matches!(
+            op.get("type").and_then(Value::as_str),
+            Some("download" | "crx3")
+        )
+    });
+    supported.then_some((pipeline, operations.as_slice()))
+}
+
+fn best_url(operations: &[Value]) -> Result<Option<Url>, ServiceError> {
+    let Some(download_op) = operations
+        .iter()
+        .find(|op| op.get("type").and_then(Value::as_str) == Some("download"))
     else {
         return Ok(None);
     };

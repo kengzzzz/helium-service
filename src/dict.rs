@@ -31,12 +31,13 @@ use crate::{
     upstream::{checked_response, read_limited},
 };
 
-pub(crate) const DEFAULT_TARBALL_URL: &str = "https://chromium.googlesource.com/chromium/deps/hunspell_dictionaries/+archive/cccf64a8acc951afe3f47fee023908e55699bc58.tar.gz";
+pub(crate) const DEFAULT_TARBALL_URL: &str = "https://chromium.googlesource.com/chromium/deps/hunspell_dictionaries/+archive/eb106bd524eea61487644fffeec0d229fa41791a.tar.gz";
 const DEFAULT_MIRROR_DIR: &str = "/tmp/helium-dictionaries";
-pub(crate) const REQUIRED_DICTIONARY: &str = "en-US-10-1.bdic";
+pub(crate) const REQUIRED_DICTIONARY: &str = "en-US-10-2.bdic";
 const SOURCE_MARKER: &str = ".source-url";
 pub(crate) const TARBALL_LIMIT: usize = 80 * 1024 * 1024;
 const STARTUP_RETRIES: usize = 3;
+const RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub(crate) struct DictionaryService {
@@ -94,19 +95,18 @@ impl DictionaryService {
             return;
         }
 
-        for attempt in 1..=STARTUP_RETRIES {
-            match self.refresh_once().await {
-                Ok(()) => {
-                    log_dictionary_state("active", attempt);
-                    return;
-                }
-                Err(_) => log_dictionary_state("retrying", attempt),
-            }
+        let mut attempt = 1;
+        while self.refresh_once().await.is_err() {
             if attempt < STARTUP_RETRIES {
+                log_dictionary_state("retrying", attempt);
                 time::sleep(Duration::from_secs(2)).await;
+            } else {
+                log_dictionary_state("unready", attempt);
+                time::sleep(RETRY_INTERVAL).await;
             }
+            attempt += 1;
         }
-        log_dictionary_state("unready", STARTUP_RETRIES);
+        log_dictionary_state("active", attempt);
     }
 
     async fn refresh_once(&self) -> Result<(), ServiceError> {
@@ -484,7 +484,7 @@ mod tests {
     fn default_tarball_is_pinned_to_browser_compatible_revision() {
         assert_eq!(
             DEFAULT_TARBALL_URL,
-            "https://chromium.googlesource.com/chromium/deps/hunspell_dictionaries/+archive/cccf64a8acc951afe3f47fee023908e55699bc58.tar.gz"
+            "https://chromium.googlesource.com/chromium/deps/hunspell_dictionaries/+archive/eb106bd524eea61487644fffeec0d229fa41791a.tar.gz"
         );
         assert!(!DEFAULT_TARBALL_URL.contains("refs/heads"));
     }

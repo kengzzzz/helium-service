@@ -1,2 +1,2 @@
-en-US-10-1.bdic
+en-US-10-2.bdic
 en-US.dic

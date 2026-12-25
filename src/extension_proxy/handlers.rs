@@ -90,7 +90,10 @@ pub(crate) async fn proxy_get(
     url: &str,
     request_headers: &HeaderMap,
 ) -> Result<Response, ServiceError> {
-    let builder = service.download_client.get(url);
+    let mut builder = service.crx_client.get(url);
+    if let Some(user_agent) = omaha::user_agent(&service).await {
+        builder = builder.header("user-agent", user_agent);
+    }
     let response = headers::copy_allowed_request_headers(builder, request_headers)
         .send()
         .await

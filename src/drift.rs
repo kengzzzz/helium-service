@@ -13,6 +13,9 @@ use crate::{
 };
 
 const UBO_ASSETS_LIMIT: usize = 4 * 1024 * 1024;
+const DICTIONARY_PIN_URL: &str =
+    "https://raw.githubusercontent.com/imputnet/helium-services/main/svc/nginx/refresh-dicts.sh";
+const DICTIONARY_PIN_LIMIT: usize = 64 * 1024;
 
 pub async fn check_upstream_compatibility() -> Result<(), String> {
     let client = upstream::metadata_client()?;
@@ -57,6 +60,14 @@ pub async fn check_upstream_compatibility() -> Result<(), String> {
     )
     .await?;
     validate_dictionary_archive(&dictionary)?;
+    let dictionary_pin = fetch(
+        &client,
+        DICTIONARY_PIN_URL,
+        DICTIONARY_PIN_LIMIT,
+        "drift_dictionary_pin",
+    )
+    .await?;
+    validate_dictionary_pin(&String::from_utf8_lossy(&dictionary_pin))?;
 
     println!("upstream uBO pins, bangs and dictionary are usable");
     Ok(())
@@ -102,6 +113,22 @@ fn validate_dictionary_archive(archive: &[u8]) -> Result<(), String> {
     validate_dictionary_paths(&paths)
 }
 
+fn validate_dictionary_pin(script: &str) -> Result<(), String> {
+    let commit = script
+        .lines()
+        .find_map(|line| line.strip_prefix("DICT_COMMIT="))
+        .map(|value| value.trim_matches('"'))
+        .filter(|value| !value.is_empty())
+        .ok_or("upstream dictionary pin is missing")?;
+    if dict::DEFAULT_TARBALL_URL.contains(commit) {
+        Ok(())
+    } else {
+        Err(format!(
+            "dictionary drift: upstream moved to {commit}, new browsers ask for its file names"
+        ))
+    }
+}
+
 fn validate_dictionary_paths(paths: &[impl AsRef<Path>]) -> Result<(), String> {
     if paths
         .iter()
@@ -129,6 +156,16 @@ mod tests {
             validate_published_checksum("imputnet/uBlock", "1.0.0", b"other", &sha256_hex(assets))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn dictionary_pin_must_match_upstream() {
+        validate_dictionary_pin(
+            "set -eu\n\nDICT_COMMIT=\"eb106bd524eea61487644fffeec0d229fa41791a\"\n",
+        )
+        .unwrap();
+        assert!(validate_dictionary_pin("DICT_COMMIT=\"0000\"\n").is_err());
+        assert!(validate_dictionary_pin("echo\n").is_err());
     }
 
     #[test]

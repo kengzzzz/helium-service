@@ -28,6 +28,7 @@ pub(crate) mod urls;
 #[derive(Clone)]
 pub struct UboService {
     pub(crate) client: Client,
+    list_client: Client,
     pub(crate) config: Arc<Config>,
     pub(crate) allowlist: Allowlist,
     cache: Cache,
@@ -39,9 +40,18 @@ pub struct UboService {
 
 impl UboService {
     pub fn new(config: Arc<Config>) -> Self {
+        let client = crate::upstream::metadata_client()
+            .expect("metadata HTTP client configuration must be valid");
+        // A custom manifest is the operator's own and may name lists on the local network.
+        let list_client = if config.uses_custom_assets() {
+            client.clone()
+        } else {
+            crate::upstream::public_client(crate::upstream::METADATA_READ_TIMEOUT)
+                .expect("list HTTP client configuration must be valid")
+        };
         Self {
-            client: crate::upstream::metadata_client()
-                .expect("metadata HTTP client configuration must be valid"),
+            client,
+            list_client,
             config,
             allowlist: Allowlist::default(),
             cache: Cache::default(),
@@ -121,10 +131,8 @@ impl UboService {
     pub fn preload_assets(&self) {
         let service = self.clone();
         tokio::spawn(async move {
-            for attempt in 1..=3 {
-                if service.handle_assets().await.is_ok() {
-                    return;
-                }
+            let mut attempt = 1;
+            while service.handle_assets().await.is_err() {
                 eprintln!(
                     "{}",
                     serde_json::json!({
@@ -134,9 +142,9 @@ impl UboService {
                         "attempt": attempt,
                     })
                 );
-                if attempt < 3 {
-                    time::sleep(Duration::from_secs(1)).await;
-                }
+                let delay = if attempt < 3 { 1 } else { 60 };
+                time::sleep(Duration::from_secs(delay)).await;
+                attempt += 1;
             }
         });
     }
@@ -297,6 +305,155 @@ mod tests {
             .strip_prefix("http://proxy.local/ubo/")
             .unwrap()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn list_redirects_to_private_addresses_are_not_served() {
+        let route = Router::new()
+            .route("/internal", axum::routing::get(|| async { "secret" }))
+            .route(
+                "/list.txt",
+                axum::routing::get(|| async { axum::response::Redirect::temporary("/internal") }),
+            );
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let list_url = format!("http://{}/list.txt", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, route).await.unwrap();
+        });
+        let manifest = manifest(&list_url);
+        let pins = pins_with_helium("9.9.8", &sha256_hex(manifest.as_bytes()));
+        let service = pinned_service(&assets_server(vec![("9.9.8", manifest)]).await);
+        service.refresh_pins(Ok(pins)).await.unwrap();
+
+        let key = easylist_key(&service).await;
+        let error = service.handle_filterlist(key).await.unwrap_err();
+        assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn patches_are_served_for_versions_this_process_never_saw() {
+        const PATCH: &str = "diff name:easylist lines:1 checksum:0\nd1 1\n";
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let route = Router::new().fallback(move |uri: axum::http::Uri| {
+            seen.lock().unwrap().push(uri.path().to_string());
+            async move {
+                match uri.path() {
+                    "/b/patches/2026.12.19.72.patch" => (StatusCode::OK, PATCH),
+                    path if path.starts_with("/b/") => (StatusCode::OK, "<!DOCTYPE html>"),
+                    _ => (StatusCode::NOT_FOUND, ""),
+                }
+            }
+        });
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, route).await.unwrap();
+        });
+
+        let list = json!({
+            "content": "filters",
+            "contentURL": format!("{source}/list.txt"),
+            "patchURLs": [format!("{source}/a/filters/"), format!("{source}/b/filters/")],
+        });
+        let manifest = to_pretty_json_4(&json!({
+            "assets.json": { "content": "internal", "contentURL": "assets/assets.json" },
+            "easylist": list,
+            "ublock-filters": list,
+        }))
+        .unwrap();
+        let pins = pins_with_helium("9.9.8", &sha256_hex(manifest.as_bytes()));
+        let service = pinned_service(&assets_server(vec![("9.9.8", manifest)]).await);
+        service.refresh_pins(Ok(pins)).await.unwrap();
+
+        // The same steps as uBlock: resolve the Diff-Path against the rewritten patchURLs.
+        let item = service.handle_assets().await.unwrap();
+        let mut json = Vec::new();
+        std::io::copy(
+            &mut brotli::Decompressor::new(item.body.as_ref(), 4096),
+            &mut json,
+        )
+        .unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let client_path = |id: &str, version: &str| {
+            Url::parse(manifest[id]["patchURLs"][0].as_str().unwrap())
+                .unwrap()
+                .join(&format!("../patches/{version}.patch#{id}"))
+                .unwrap()
+                .path()
+                .strip_prefix("/ubo")
+                .unwrap()
+                .to_string()
+        };
+
+        for id in ["easylist", "ublock-filters"] {
+            let path = client_path(id, "2026.12.19.72");
+            assert!(service.handle_filterlist(path).await.is_ok(), "{id}");
+        }
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                "/a/patches/2026.12.19.72.patch",
+                "/b/patches/2026.12.19.72.patch"
+            ],
+            "both sources are tried once and the lists share the patch"
+        );
+
+        let unpublished = client_path("easylist", "2026.12.25.132");
+        let error = service.handle_filterlist(unpublished).await.unwrap_err();
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+
+        let before = requests.lock().unwrap().len();
+        for path in [
+            "/easylist/patches/x.patch",
+            "/easylist/patches/1.2.3.patch",
+            "/easylist/patches/../../1.2.3.4.patch",
+            "/easylist/patches/2026.12.19.72.txt",
+            "/other/patches/2026.12.19.72.patch",
+        ] {
+            let error = service
+                .handle_filterlist(path.to_string())
+                .await
+                .unwrap_err();
+            assert_eq!(error.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        assert_eq!(requests.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn pin_refresh_drops_mirrors_that_the_new_manifest_removed() {
+        let manifest = |mirrors: serde_json::Value| {
+            to_pretty_json_4(&json!({
+                "assets.json": { "content": "internal", "contentURL": "assets/assets.json" },
+                "easylist": {
+                    "content": "filters",
+                    "contentURL": "https://lists.example/easylist.txt",
+                    "cdnURLs": mirrors,
+                }
+            }))
+            .unwrap()
+        };
+        let first = manifest(json!(["https://old-cdn.example/easylist.txt"]));
+        let second = manifest(json!(["https://new-cdn.example/easylist.txt"]));
+        let first_pins = pins_with_helium("9.9.8", &sha256_hex(first.as_bytes()));
+        let second_pins = pins_with_helium("9.9.9", &sha256_hex(second.as_bytes()));
+        let service =
+            pinned_service(&assets_server(vec![("9.9.8", first), ("9.9.9", second)]).await);
+
+        service.refresh_pins(Ok(first_pins)).await.unwrap();
+        service.refresh_pins(Ok(second_pins)).await.unwrap();
+        let key = easylist_key(&service).await;
+        assert_eq!(
+            service.allowlist.get_urls_for_path(&key).await.unwrap(),
+            [
+                "https://lists.example/easylist.txt",
+                "https://new-cdn.example/easylist.txt"
+            ]
+        );
     }
 
     #[tokio::test]

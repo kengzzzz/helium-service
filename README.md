@@ -69,7 +69,7 @@ docker run --env-file .env -p 8000:8000 helium-service
 To reuse an unchanged dictionary mirror across container replacements, mount a
 writable volume at `/tmp/helium-dictionaries` (or the configured
 `DICT_MIRROR_DIR`). The service records the source URL with the mirror and only
-downloads the archive when that marker or the required `en-US-10-1.bdic` is
+downloads the archive when that marker or the required `en-US-10-2.bdic` is
 missing.
 
 ## Operations

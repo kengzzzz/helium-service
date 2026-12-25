@@ -18,6 +18,7 @@ mod response_v3;
 mod response_v4;
 
 const MAX_EXTENSIONS_PER_REQUEST: usize = 100;
+const MAX_VERSION_LEN: usize = "65535.65535.65535.65535".len();
 pub(crate) const OMAHA_JSON_PREFIX: &str = ")]}'";
 
 #[derive(Clone, Default)]
@@ -57,16 +58,20 @@ struct RequestData {
     response_type: ResponseType,
 }
 
+pub(crate) async fn user_agent(service: &ExtensionProxyService) -> Option<String> {
+    let version = service
+        .omaha
+        .chromium_versions
+        .random_version(&service.client, &service.config.versions_url)
+        .await
+        .ok()?;
+    Some(request::chrome_user_agent(&version))
+}
+
 pub(crate) async fn handle_omaha_query(
     service: ExtensionProxyService,
     request: Request<Body>,
 ) -> Result<Response, ServiceError> {
-    let user_agent = request
-        .headers()
-        .get("user-agent")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
     let data = get_data(request).await?;
     let apps = check_apps(data.apps)?;
     if apps.is_empty() {
@@ -76,8 +81,7 @@ pub(crate) async fn handle_omaha_query(
     let mut apps_with_mixins = add_random_extensions(&service, &apps).await;
     fastrand::shuffle(&mut apps_with_mixins);
 
-    let mut omaha_response =
-        request::request(&service, data.protocol, &apps_with_mixins, &user_agent).await?;
+    let mut omaha_response = request::request(&service, data.protocol, &apps_with_mixins).await?;
 
     add_to_pool_from_response(&service, &omaha_response).await;
     unmix_response(&apps, &mut omaha_response)?;
@@ -237,7 +241,7 @@ fn check_apps(apps: Vec<App>) -> Result<Vec<App>, ServiceError> {
         if !is_valid_app_id(&app.appid) {
             return Err(bad_request(format!("invalid app id -- {}", app.appid)));
         }
-        if app.version.is_empty() || app.version.len() > 16 {
+        if app.version.is_empty() || app.version.len() > MAX_VERSION_LEN {
             return Err(bad_request(format!("invalid version -- {}", app.version)));
         }
     }
@@ -245,7 +249,8 @@ fn check_apps(apps: Vec<App>) -> Result<Vec<App>, ServiceError> {
 }
 
 async fn add_random_extensions(service: &ExtensionProxyService, apps: &[App]) -> Vec<App> {
-    let n_apps_to_mixin = ((apps.len() as f64).log2() + 1.0).ceil() as usize * 2;
+    let n_apps_to_mixin = (((apps.len() as f64).log2() + 1.0).ceil() as usize * 2)
+        .min(MAX_EXTENSIONS_PER_REQUEST.saturating_sub(apps.len()));
     let id_set = apps
         .iter()
         .map(|app| app.appid.as_str())
@@ -268,11 +273,9 @@ async fn add_to_pool(service: &ExtensionProxyService, app: App) {
     const MAX_EXTENSIONS_IN_POOL: usize = 1024;
 
     let mut pool = service.omaha.mixins.lock().await;
-    if !pool
-        .apps
-        .iter()
-        .any(|entry| entry.appid == app.appid && entry.version == app.version)
-    {
+    if let Some(entry) = pool.apps.iter_mut().find(|entry| entry.appid == app.appid) {
+        entry.version = app.version;
+    } else {
         pool.apps.insert(0, app);
     }
     if pool.apps.len() > MAX_EXTENSIONS_IN_POOL {
@@ -413,7 +416,201 @@ fn text_escape(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::{net::SocketAddr, sync::Mutex as StdMutex};
+
+    use axum::{Router, extract::State, routing::post};
+    use http_body_util::BodyExt;
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+    use url::Url;
+
     use super::*;
+    use crate::extension_proxy::ExtensionProxyConfig;
+
+    const APP_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const APP_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    type Seen = Arc<StdMutex<Vec<(axum::http::HeaderMap, Value)>>>;
+
+    async fn update_server(answer: fn(&Value) -> Value) -> (ExtensionProxyService, Seen) {
+        let seen = Seen::default();
+        let route = Router::new()
+            .route(
+                "/update",
+                post(
+                    move |State(seen): State<Seen>,
+                          headers: axum::http::HeaderMap,
+                          body: String| async move {
+                        let body: Value = serde_json::from_str(&body).unwrap();
+                        let response = answer(&body);
+                        seen.lock().unwrap().push((headers, body));
+                        format!("{OMAHA_JSON_PREFIX}\n{response}")
+                    },
+                ),
+            )
+            .route(
+                "/versions",
+                axum::routing::get(|| async { r#"[{"version":"159.0.8154.112"}]"# }),
+            )
+            .with_state(Arc::clone(&seen));
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, route).await.unwrap();
+        });
+        let url = |path: &str| Url::parse(&format!("{base}{path}")).unwrap();
+        let service = ExtensionProxyService::new(Arc::new(ExtensionProxyConfig {
+            proxy_base_url: Some(Url::parse("https://helium.example.com/ext/").unwrap()),
+            hmac_secret: Some(b"abcdefghijklmnopqrstuvwxyz123456".to_vec()),
+            components_url: url("components"),
+            update_url: url("update"),
+            versions_url: url("versions"),
+        }));
+        (service, seen)
+    }
+
+    async fn check(service: &ExtensionProxyService, apps: Value) -> (StatusCode, String) {
+        let response = crate::extension_proxy::app(service.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("user-agent", "Mozilla/5.0 (X11; Linux x86_64) Chrome/158")
+                    .body(Body::from(
+                        serde_json::json!({ "request": { "protocol": "4.0", "apps": apps } })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn update_with_compressed_pipeline(_: &Value) -> Value {
+        let download = |name: &str| {
+            serde_json::json!({
+                "type": "download",
+                "size": 1,
+                "out": { "sha256": name },
+                "urls": [{ "url": format!("https://clients2.googleusercontent.com/{name}") }],
+            })
+        };
+        serde_json::json!({ "response": { "protocol": "4.0", "apps": [
+            { "appid": APP_A, "status": "error-unknownApplication" },
+            { "appid": APP_B, "status": "ok", "updatecheck": {
+                "status": "ok",
+                "nextversion": "2.0",
+                "pipelines": [
+                    { "pipeline_id": "xz", "operations": [
+                        download("small.xz"), { "type": "xz" }, { "type": "crx3" }
+                    ] },
+                    { "pipeline_id": "full", "operations": [
+                        download("full.crx"), { "type": "crx3", "in": { "sha256": "full.crx" } }
+                    ] },
+                ],
+            } },
+        ] } })
+    }
+
+    fn app_id(mut index: usize) -> String {
+        let mut id = String::new();
+        for _ in 0..32 {
+            id.push((b'a' + (index % 16) as u8) as char);
+            index /= 16;
+        }
+        id
+    }
+
+    #[tokio::test]
+    async fn mixins_never_push_a_request_over_the_limit() {
+        let (service, seen) = update_server(update_with_compressed_pipeline).await;
+        for index in 1000..1100 {
+            for version in ["1.0", "2.0"] {
+                let app = App {
+                    appid: app_id(index),
+                    version: version.to_string(),
+                    updatecheck: None,
+                };
+                add_to_pool(&service, app).await;
+            }
+        }
+        assert_eq!(service.omaha.mixins.lock().await.apps.len(), 100);
+
+        let apps = (0..95)
+            .map(|index| serde_json::json!({ "appid": app_id(index), "version": "1.0" }))
+            .collect::<Vec<_>>();
+        let (status, body) = check(&service, Value::Array(apps)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].1["request"]["apps"].as_array().unwrap().len(), 100);
+    }
+
+    #[tokio::test]
+    async fn accepts_every_version_chrome_accepts() {
+        let (service, _) = update_server(update_with_compressed_pipeline).await;
+        let apps = serde_json::json!([{ "appid": APP_B, "version": "2025.1031.1435.12345" }]);
+        assert_eq!(check(&service, apps).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn update_checks_hide_the_client_user_agent() {
+        let (service, seen) = update_server(update_with_compressed_pipeline).await;
+        check(
+            &service,
+            serde_json::json!([{ "appid": APP_B, "version": "1.0" }]),
+        )
+        .await;
+
+        let seen = seen.lock().unwrap();
+        let user_agent = seen[0].0["user-agent"].to_str().unwrap();
+        assert!(user_agent.contains("Windows NT 10.0"), "{user_agent}");
+        assert!(user_agent.contains("Chrome/159.0.0.0"), "{user_agent}");
+    }
+
+    #[tokio::test]
+    async fn update_checks_send_no_usage_pings() {
+        let (service, seen) = update_server(update_with_compressed_pipeline).await;
+        check(
+            &service,
+            serde_json::json!([{ "appid": APP_B, "version": "1.0" }]),
+        )
+        .await;
+
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].1["request"]["apps"][0].get("ping").is_none());
+    }
+
+    #[tokio::test]
+    async fn v4_keeps_updates_when_one_app_is_unknown_or_compressed() {
+        let (service, _) = update_server(update_with_compressed_pipeline).await;
+        let (status, body) = check(
+            &service,
+            serde_json::json!([
+                { "appid": APP_A, "version": "1.0" },
+                { "appid": APP_B, "version": "1.0" },
+            ]),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: Value = serde_json::from_str(&body[OMAHA_JSON_PREFIX.len()..]).unwrap();
+        let apps = &body["response"]["apps"];
+        assert_eq!(apps[0]["status"], "error-unknownApplication");
+        assert!(apps[0].get("updatecheck").is_none());
+        let pipelines = apps[1]["updatecheck"]["pipelines"].as_array().unwrap();
+        assert_eq!(pipelines.len(), 1);
+        assert_eq!(pipelines[0]["pipeline_id"], "full");
+        let url = pipelines[0]["operations"][0]["urls"][0]["url"]
+            .as_str()
+            .unwrap();
+        assert!(url.contains("full.crx"), "{url}");
+    }
 
     #[test]
     fn get_apps_from_query_defaults_missing_version() {

@@ -4,12 +4,17 @@ use std::fs;
 use url::Url;
 
 const COMPONENTS_URL: &str = "https://components.helium.computer/";
+const OLD_EXAMPLE_SECRET: &str = "replace-with-at-least-32-random-characters";
+const UPDATE_URL: &str = "https://clients2.google.com/service/update2/json";
+const VERSIONS_URL: &str = "https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Windows&num=5&offset=0";
 
 #[derive(Clone)]
 pub struct ExtensionProxyConfig {
     pub(crate) proxy_base_url: Option<Url>,
     pub(crate) hmac_secret: Option<Vec<u8>>,
     pub(crate) components_url: Url,
+    pub(crate) update_url: Url,
+    pub(crate) versions_url: Url,
 }
 
 impl ExtensionProxyConfig {
@@ -34,6 +39,8 @@ impl ExtensionProxyConfig {
             proxy_base_url,
             hmac_secret,
             components_url: Url::parse(COMPONENTS_URL).map_err(|err| err.to_string())?,
+            update_url: Url::parse(UPDATE_URL).map_err(|err| err.to_string())?,
+            versions_url: Url::parse(VERSIONS_URL).map_err(|err| err.to_string())?,
         })
     }
 
@@ -71,6 +78,10 @@ fn resolve_hmac_secret(
             ));
         }
         return Ok(Some(secret.to_vec()));
+    }
+
+    if inline.as_deref() == Some(OLD_EXAMPLE_SECRET) {
+        return Err("HMAC_SECRET is still the public example value from .env.example".to_string());
     }
 
     match inline.filter(|value| !value.is_empty()) {
@@ -236,6 +247,11 @@ mod tests {
 
         let err = resolve_hmac_secret(Some(file.path_str()), None).unwrap_err();
         assert!(err.contains("could not be read"), "got: {err}");
+    }
+
+    #[test]
+    fn public_example_secret_is_refused() {
+        assert!(resolve_hmac_secret(None, Some(OLD_EXAMPLE_SECRET.to_string())).is_err());
     }
 
     #[test]

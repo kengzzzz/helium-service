@@ -85,6 +85,7 @@ impl UboService {
         let mut manifest: Map<String, Value> =
             serde_json::from_str(&asset_list).map_err(ServiceError::internal)?;
         let mut asset_urls: HashMap<String, Vec<String>> = HashMap::new();
+        let mut patch_sources: HashMap<String, Vec<String>> = HashMap::new();
 
         for (id, asset) in manifest.iter_mut() {
             let object = asset
@@ -141,7 +142,11 @@ impl UboService {
                 object.insert("contentURL".to_string(), Value::Array(urls));
             }
 
-            if object.contains_key("patchURLs") {
+            if let Some(patch_urls) = object.get("patchURLs") {
+                let mut sources = Vec::new();
+                append_string_values(patch_urls, &mut sources);
+                sources.retain(|url| is_valid_http_url(url));
+                patch_sources.insert(id.clone(), sources);
                 object.insert(
                     "patchURLs".to_string(),
                     Value::Array(vec![Value::String(join_url(
@@ -157,8 +162,9 @@ impl UboService {
         // Keyed per manifest so filter routes from a superseded manifest stay valid for
         // clients that still hold it.
         self.allowlist
-            .add_entries(&cache_key(expected_checksum), asset_urls)
+            .add_manifest(&cache_key(expected_checksum), asset_urls)
             .await;
+        self.allowlist.set_patch_sources(patch_sources).await;
         to_pretty_json_4(&Value::Object(manifest)).map_err(ServiceError::internal)
     }
 }

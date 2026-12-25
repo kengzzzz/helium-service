@@ -1,7 +1,6 @@
 use axum::http::{HeaderMap, HeaderValue};
 
 pub(crate) const SAFE_REQUEST_HEADERS: &[&str] = &[
-    "user-agent",
     "accept-encoding",
     "range",
     "if-match",

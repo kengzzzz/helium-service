@@ -82,6 +82,9 @@ pub(crate) fn parse_url_strict(value: &str) -> Result<Url, ServiceError> {
             "usernames/passwords/ports in url are disallowed",
         ));
     }
+    if crate::public_net::has_private_address(&url) {
+        return Err(bad_request("private addresses in url are disallowed"));
+    }
 
     Ok(url)
 }

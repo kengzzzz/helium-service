@@ -30,7 +30,11 @@ pub(crate) fn join_url(base: &Url, path: &str) -> Result<String, ServiceError> {
 }
 
 pub(crate) fn join_source_relative(base: &str, relative_path: &str) -> Option<String> {
-    let mut url = Url::parse(base).ok()?.join(relative_path).ok()?;
+    let base = Url::parse(base).ok()?;
+    let mut url = base.join(relative_path).ok()?;
+    if url.origin() != base.origin() {
+        return None;
+    }
     url.set_fragment(None);
     Some(url.to_string())
 }
@@ -69,6 +73,18 @@ pub(crate) fn posix_join(base: &str, relative: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn include_urls_stay_on_the_list_origin() {
+        let base = "https://lists.example/a/list.txt";
+        assert_eq!(
+            join_source_relative(base, "sub/b.txt#x").as_deref(),
+            Some("https://lists.example/a/sub/b.txt")
+        );
+        for path in ["//10.0.0.1/x", "/\\10.0.0.1/x", "\\\\10.0.0.1/x"] {
+            assert_eq!(join_source_relative(base, path), None, "{path}");
+        }
+    }
 
     #[test]
     fn posix_include_paths_stay_under_parent() {

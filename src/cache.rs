@@ -13,9 +13,15 @@ use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
-use tokio::{sync::Mutex, time};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time,
+};
 
 use crate::{error::ServiceError, ubo::tags::resource_tag};
+
+/// Brotli at quality 11 needs about 65 MB per list, so only a few may run at once.
+static COMPRESSION_SLOTS: Semaphore = Semaphore::const_new(4);
 
 #[derive(Clone, Default)]
 pub(crate) struct Cache {
@@ -78,7 +84,9 @@ impl Cache {
             } else {
                 let cache = self.clone();
                 let future_key = key.clone();
-                let future = async move {
+                // Runs as its own task, so a client that disconnects does not leave a
+                // half-finished download behind for the next one.
+                let task = tokio::spawn(async move {
                     let result = async {
                         let value = source().await?;
                         let item = build_cached_item(value, &options).await?;
@@ -90,6 +98,10 @@ impl Cache {
                     .await;
                     cache.inflight.lock().await.remove(&future_key);
                     result
+                });
+                let future = async move {
+                    task.await
+                        .unwrap_or_else(|err| Err(ServiceError::internal(err)))
                 }
                 .boxed()
                 .shared();
@@ -187,6 +199,10 @@ async fn build_cached_item(
     options: &CacheOptions,
 ) -> Result<CachedItem, ServiceError> {
     let etag = resource_tag(&value);
+    let _slot = COMPRESSION_SLOTS
+        .acquire()
+        .await
+        .map_err(ServiceError::internal)?;
     let body = tokio::task::spawn_blocking(move || brotli_compress_text(&value))
         .await
         .map_err(ServiceError::internal)??;
@@ -248,6 +264,24 @@ mod tests {
             task.await.unwrap().unwrap();
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn disconnected_client_does_not_stall_the_entry() {
+        let cache = Cache::default();
+        let request = cache.materialize("key".to_string(), options(), || async {
+            time::sleep(Duration::from_millis(50)).await;
+            Ok("value".to_string())
+        });
+        assert!(
+            time::timeout(Duration::from_millis(10), request)
+                .await
+                .is_err()
+        );
+
+        time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(cache.stats().await.count, 1);
+        assert!(cache.inflight.lock().await.is_empty());
     }
 
     #[tokio::test]

@@ -22,6 +22,7 @@ pub use config::ExtensionProxyConfig;
 pub struct ExtensionProxyService {
     client: Client,
     download_client: Client,
+    crx_client: Client,
     config: Arc<ExtensionProxyConfig>,
     omaha: omaha::OmahaState,
 }
@@ -33,6 +34,8 @@ impl ExtensionProxyService {
                 .expect("metadata HTTP client configuration must be valid"),
             download_client: crate::upstream::download_client()
                 .expect("download HTTP client configuration must be valid"),
+            crx_client: crate::upstream::public_client(crate::upstream::DOWNLOAD_READ_TIMEOUT)
+                .expect("CRX HTTP client configuration must be valid"),
             config,
             omaha: omaha::OmahaState::default(),
         }

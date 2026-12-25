@@ -206,7 +206,8 @@ fn response(
                 .as_bytes()
                 .split(|byte| *byte == b',')
                 .take(8)
-                .any(|candidate| candidate.trim_ascii() == etag)
+                .map(<[u8]>::trim_ascii)
+                .any(|candidate| candidate.strip_prefix(b"W/").unwrap_or(candidate) == etag)
         })
         .unwrap_or(false);
 
@@ -248,6 +249,18 @@ mod tests {
         assert!(validate(b"[]").is_err());
         assert!(validate(b"[{\"s\": \"missing url\", \"ts\": []}]").is_err());
         assert!(validate(&[0xff, b'[', b']']).is_err());
+    }
+
+    #[test]
+    fn weak_etag_from_a_compressing_proxy_still_matches() {
+        let service = BangsService::default();
+        let etag = service.snapshot().etag.to_str().unwrap().to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, format!("W/{etag}").parse().unwrap());
+        assert_eq!(
+            response(&service, &headers, true).unwrap().status(),
+            StatusCode::NOT_MODIFIED
+        );
     }
 
     #[test]

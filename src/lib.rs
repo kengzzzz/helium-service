@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use axum::{Router, http::StatusCode, middleware, routing::get};
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+};
 
 mod allowlist;
 mod bangs;
@@ -14,6 +17,7 @@ mod error;
 pub mod extension_proxy;
 pub mod http;
 mod observability;
+mod public_net;
 pub mod ubo;
 mod upstream;
 
@@ -45,6 +49,15 @@ pub async fn run() -> Result<(), String> {
 
     ubo_service.preload_assets();
 
+    let mut terminate = signal(SignalKind::terminate())
+        .map_err(|err| format!("failed to listen for SIGTERM: {err}"))?;
+    let shutdown = async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    };
+
     axum::serve(
         listener,
         app_with_dictionary(
@@ -54,6 +67,7 @@ pub async fn run() -> Result<(), String> {
             bangs_service,
         ),
     )
+    .with_graceful_shutdown(shutdown)
     .await
     .map_err(|err| format!("server error: {err}"))
 }
@@ -99,7 +113,7 @@ fn app_with_dictionary(
             extension_proxy_service.clone(),
         ))
         .nest("/ubo", ubo_app(ubo_service))
-        .nest("/ext", extension_proxy::app(extension_proxy_service))
+        .nest_service("/ext", extension_proxy::app(extension_proxy_service))
         .layer(middleware::from_fn(observability::log_request))
 }
 
@@ -435,6 +449,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unprefixed.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn extension_updates_are_served_with_and_without_trailing_slash() {
+        let ubo_service = test_service(
+            "http://proxy.local/ubo/",
+            "http://127.0.0.1:9/assets.json",
+            "unused",
+        );
+        let app = app(ubo_service, test_extension_proxy_service());
+
+        for uri in ["/ext", "/ext/"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{uri}");
+        }
     }
 
     #[tokio::test]
@@ -785,6 +824,8 @@ mod tests {
             proxy_base_url: Some(Url::parse("http://proxy.local/ext/").unwrap()),
             hmac_secret: Some(b"abcdefghijklmnopqrstuvwxyz123456".to_vec()),
             components_url: Url::parse("http://127.0.0.1:9/").unwrap(),
+            update_url: Url::parse("http://127.0.0.1:9/").unwrap(),
+            versions_url: Url::parse("http://127.0.0.1:9/").unwrap(),
         }))
     }
 

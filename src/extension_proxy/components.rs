@@ -212,6 +212,8 @@ mod tests {
         chrome_components_app(ExtensionProxyService::new(Arc::new(ExtensionProxyConfig {
             proxy_base_url: proxy_base_url.map(|url| Url::parse(url).unwrap()),
             hmac_secret: None,
+            update_url: components_url.clone(),
+            versions_url: components_url.clone(),
             components_url,
         })))
     }

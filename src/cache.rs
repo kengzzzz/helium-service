@@ -214,10 +214,18 @@ async fn build_cached_item(
     })
 }
 
+/// uBlock gives up after 30 s without data, and quality 11 needs longer for a list of 30 MB.
+const FAST_COMPRESSION_FROM: usize = 4 * 1024 * 1024;
+
 fn brotli_compress_text(value: &str) -> Result<Vec<u8>, ServiceError> {
+    let quality = if value.len() >= FAST_COMPRESSION_FROM {
+        5
+    } else {
+        11
+    };
     let mut output = Vec::new();
     {
-        let mut writer = brotli::CompressorWriter::new(&mut output, 4096, 11, 22);
+        let mut writer = brotli::CompressorWriter::new(&mut output, 4096, quality, 22);
         writer
             .write_all(value.as_bytes())
             .map_err(ServiceError::internal)?;

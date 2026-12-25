@@ -586,6 +586,28 @@ mod tests {
         assert!(seen[0].1["request"]["apps"][0].get("ping").is_none());
     }
 
+    fn malware_without_update(_: &Value) -> Value {
+        serde_json::json!({ "response": { "protocol": "4.0", "apps": [
+            { "appid": APP_A, "status": "ok", "updatecheck": {
+                "status": "noupdate", "_malware": "true", "_other": "x"
+            } },
+        ] } })
+    }
+
+    #[tokio::test]
+    async fn v4_keeps_the_malware_mark() {
+        let (service, _) = update_server(malware_without_update).await;
+        let apps = serde_json::json!([{ "appid": APP_A, "version": "1.0" }]);
+        let (status, body) = check(&service, apps).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: Value = serde_json::from_str(&body[OMAHA_JSON_PREFIX.len()..]).unwrap();
+        assert_eq!(
+            body["response"]["apps"][0]["updatecheck"],
+            serde_json::json!({ "status": "noupdate", "_malware": "true" })
+        );
+    }
+
     #[tokio::test]
     async fn v4_keeps_updates_when_one_app_is_unknown_or_compressed() {
         let (service, _) = update_server(update_with_compressed_pipeline).await;

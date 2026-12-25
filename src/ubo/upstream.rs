@@ -6,7 +6,7 @@ use crate::{
     upstream::{checked_response, read_limited},
 };
 
-const FILTER_LIST_LIMIT: usize = 32 * 1024 * 1024;
+const FILTER_LIST_LIMIT: usize = 64 * 1024 * 1024;
 const PATCH_LIMIT: usize = 8 * 1024 * 1024;
 
 /// A patch that is not published yet is normal: one source answers 404, the other one

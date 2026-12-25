@@ -63,6 +63,9 @@ pub(super) async fn reload_assets(
         .await
 }
 
+/// Not updated since 2026-10-13. The fastest mirror wins, so it would hide the current list.
+const STALE_MIRROR: &str = "https://phishing-filter.pages.dev/";
+
 impl UboService {
     async fn prepare_asset_string(
         &self,
@@ -112,7 +115,7 @@ impl UboService {
 
             let source_urls: Vec<String> = all_urls
                 .iter()
-                .filter(|url| is_valid_http_url(url))
+                .filter(|url| is_valid_http_url(url) && !url.starts_with(STALE_MIRROR))
                 .cloned()
                 .collect();
             let locals: Vec<String> = all_urls

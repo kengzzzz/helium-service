@@ -67,7 +67,28 @@ async fn filter_response(
     }))
 }
 
+/// Marks from the store that Chromium reads, `_malware` disables the extension.
+const STORE_FLAGS: &[&str] = &[
+    "_malware",
+    "_esbAllowlist",
+    "_potentially_uws",
+    "_policy_violation",
+];
+
 async fn filter_updatecheck(
+    service: &ExtensionProxyService,
+    updatecheck: &Value,
+) -> Result<Value, ServiceError> {
+    let mut filtered = rewrite_updatecheck(service, updatecheck).await?;
+    for flag in STORE_FLAGS {
+        if let Some(value) = updatecheck.get(*flag) {
+            filtered[*flag] = value.clone();
+        }
+    }
+    Ok(filtered)
+}
+
+async fn rewrite_updatecheck(
     service: &ExtensionProxyService,
     updatecheck: &Value,
 ) -> Result<Value, ServiceError> {
